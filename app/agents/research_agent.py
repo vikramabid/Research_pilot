@@ -17,6 +17,7 @@ load_dotenv()
 
 class ResearchState(TypedDict):
     question: str
+    plan: list[str]
     answer: str
 
 
@@ -26,10 +27,48 @@ class ResearchState(TypedDict):
 
 llm = ChatGoogleGenerativeAI(
     model="gemini-3.6-flash",
-    temperature=0
+    max_retries=5
 )
 
+def planner_agent(state: ResearchState):
+    question = state["question"]
 
+    prompt = f"""
+You are a research planning agent.
+
+Break the following research question into
+3 to 5 concrete research tasks.
+
+Research question:
+{question}
+
+Return only the tasks as a numbered list.
+"""
+
+    try:
+        response = llm.invoke(prompt)
+
+        plan_text = response.content
+
+        plan = [
+            line.strip()
+            for line in plan_text.split("\n")
+            if line.strip()
+        ]
+
+        return {"plan": plan}
+
+    except Exception as e:
+        print(f"Planner error: {e}")
+        return {
+            "plan": [
+                "Identify the key concepts related to the research question",
+                "Review existing research and approaches",
+                "Analyze important challenges and limitations",
+                "Identify research gaps",
+                "Suggest future research directions"
+            ]
+        }
 # -----------------------------
 # 3. Define Agent Node
 # -----------------------------
@@ -37,21 +76,26 @@ llm = ChatGoogleGenerativeAI(
 def research_agent(state: ResearchState):
 
     question = state["question"]
+    plan = state["plan"]
 
     prompt = f"""
-You are ResearchPilot, an AI research assistant.
+    You are ResearchPilot, an AI research assistant.
 
-Answer the following research question clearly and accurately.
+    Research question:
+    {question}
 
-Question:
-{question}
+    Research plan:
+    {plan}
 
-Provide:
-1. A short explanation
-2. Important points
-3. Key challenges
-4. Possible future directions
-"""
+    Follow the research plan and provide a structured answer.
+
+    Include:
+    1. Explanation
+    2. Important findings
+    3. Challenges
+    4. Limitations
+    5. Future research directions
+    """
 
     response = llm.invoke(prompt)
 
@@ -66,9 +110,11 @@ Provide:
 
 graph = StateGraph(ResearchState)
 
+graph.add_node("planner", planner_agent)
 graph.add_node("research_agent", research_agent)
 
-graph.add_edge(START, "research_agent")
+graph.add_edge(START, "planner")
+graph.add_edge("planner", "research_agent")
 graph.add_edge("research_agent", END)
 
 research_graph = graph.compile()
@@ -83,9 +129,9 @@ if __name__ == "__main__":
     question = input("\nEnter your research question: ")
 
     result = research_graph.invoke({
-        "question": question,
-        "answer": ""
-    })
+    "question": question,
+    "answer": ""
+})
 
     print("\n==============================")
     print("ResearchPilot")
