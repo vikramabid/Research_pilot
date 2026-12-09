@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 from langchain_tavily import TavilySearch
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import StateGraph, START, END
-
+from urllib.parse import urlparse
 
 # ============================================================
 # 1. LOAD ENVIRONMENT VARIABLES
@@ -23,9 +23,60 @@ class ResearchState(TypedDict):
     question: str
     plan: list[str]
     research_sources: list[str]
+    search_results: list[str]
     answer: str
     next_action: str
 
+
+ACADEMIC_DOMAINS = [
+    "arxiv.org",
+    "aclweb.org",
+    "aclanthology.org",
+    "openreview.net",
+    "proceedings.neurips.cc",
+    "papers.nips.cc",
+    "ieeexplore.ieee.org",
+    "dl.acm.org",
+    "link.springer.com",
+    "sciencedirect.com",
+    "nature.com",
+    "science.org",
+    "pubmed.ncbi.nlm.nih.gov",
+    "jmlr.org",
+    "aaai.org",
+    "ijcai.org",
+    "cvf.org",
+    "proceedings.mlr.press"
+]
+
+def is_academic_source(url: str) -> bool:
+    """
+    Check whether a URL belongs to a recognized
+    academic research platform or publisher.
+    """
+
+    if not url:
+        return False
+
+    try:
+        domain = urlparse(url).hostname
+
+        if not domain:
+            return False
+
+        domain = domain.lower()
+
+        for academic_domain in ACADEMIC_DOMAINS:
+            if (
+                domain == academic_domain
+                or domain.endswith("." + academic_domain)
+            ):
+                return True
+
+        return False
+
+    except Exception:
+        return False
 
 # ============================================================
 # 3. RESPONSE HELPER
@@ -199,8 +250,9 @@ Clearly organize the response.
 # 8. WEB SEARCH AGENT
 # ============================================================
 
-def web_search_agent(state: ResearchState):
 
+
+def web_search_agent(state: ResearchState):
     question = state["question"]
 
     print("\n[Web Search Agent] Searching the web...")
@@ -208,25 +260,52 @@ def web_search_agent(state: ResearchState):
 
     try:
         search = TavilySearch(
-            max_results=5,
+            max_results=10,
             topic="general"
         )
 
         results = search.invoke({"query": question})
-
         search_results = results.get("results", [])
 
         if not search_results:
+            print("[Web Search Agent] No results found.")
+
             return {
                 "answer": "No relevant web search results found.",
-                "research_sources": []
+                "research_sources": [],
+                "search_results": []
             }
+
+        academic_results = []
+        other_results = []
+
+        # Classify retrieved sources
+        for item in search_results:
+            url = item.get("url", "")
+
+            if is_academic_source(url):
+                academic_results.append(item)
+            else:
+                other_results.append(item)
+
+        # Prefer academic sources, but retain fallback results
+        if academic_results:
+            selected_results = academic_results + other_results[:2]
+            print(
+                f"[Web Search Agent] Academic sources found: "
+                f"{len(academic_results)}"
+            )
+        else:
+            selected_results = search_results
+            print(
+                "[Web Search Agent] No academic domains found. "
+                "Using general search results."
+            )
 
         formatted_results = []
         research_sources = []
 
-        for index, item in enumerate(search_results, start=1):
-
+        for index, item in enumerate(selected_results, start=1):
             title = item.get("title", "Untitled")
             url = item.get("url", "")
             content = item.get(
@@ -235,48 +314,125 @@ def web_search_agent(state: ResearchState):
             )
             score = item.get("score", 0)
 
+            source_type = (
+                "Academic Domain"
+                if is_academic_source(url)
+                else "General Source"
+            )
+
             if url:
                 research_sources.append(url)
 
             formatted_results.append(
                 f"""
-### {index}. {title}
-
-**URL:** {url}
-
-**Relevance Score:** {score:.3f}
-
-**Content:**
+Source [{index}]
+Title: {title}
+URL: {url}
+Source Type: {source_type}
+Relevance Score: {score}
+Content:
 {content}
 """
             )
 
-        answer = (
-            f"# Web Research Results\n\n"
-            f"**Research Question:** {question}\n\n"
-            f"**Sources Found:** {len(search_results)}\n\n"
-            + "\n".join(formatted_results)
-        )
-
         print(
-            f"[Web Search Agent] Successfully retrieved "
-            f"{len(search_results)} results."
+            f"[Web Search Agent] Selected "
+            f"{len(selected_results)} sources for synthesis."
         )
 
         return {
-            "answer": answer,
-            "research_sources": research_sources
+            "answer": "Web search and source filtering completed.",
+            "research_sources": research_sources,
+            "search_results": formatted_results
         }
 
     except Exception as error:
-
         print(f"[Web Search Agent] Error: {error}")
 
         return {
             "answer": f"Web search failed: {error}",
-            "research_sources": []
+            "research_sources": [],
+            "search_results": []
         }
 
+
+def research_synthesis_agent(state: ResearchState):
+    question = state["question"]
+    search_results = state["search_results"]
+
+    print("\n[Research Synthesis Agent] Analyzing web sources...")
+
+    if not search_results:
+        return {
+            "answer": "Synthesis could not be performed because no web sources were retrieved."
+        }
+
+    sources_text = "\n\n".join(search_results)
+
+    prompt = f"""
+You are ResearchPilot, an expert research synthesis agent.
+
+Research Question:
+{question}
+
+Retrieved Web Sources:
+{sources_text}
+
+Your task is to synthesize the retrieved information into
+a comprehensive research report.
+
+Use the following structure:
+
+1. Introduction
+   Introduce the research topic.
+
+2. Key Findings
+   Explain the most important findings from the sources.
+
+3. Comparative Analysis
+   Compare different perspectives or approaches where relevant.
+
+4. Challenges and Limitations
+   Identify important challenges and limitations supported
+   by the retrieved sources.
+
+5. Research Gaps
+   Identify areas that need further investigation.
+   Clearly distinguish evidence from your own inference.
+
+6. Conclusion
+   Summarize the major findings.
+
+7. References
+   List the sources using their original source numbers,
+   titles, and URLs.
+
+Important Instructions:
+- Use only the retrieved sources for factual claims.
+- Add inline references such as [1], [2], and [3].
+- Do not invent research papers, authors, statistics, or URLs.
+- Do not claim that a source supports something it does not.
+- If the sources do not provide enough evidence, say so.
+- Clearly identify any inference or uncertainty.
+- Write in clear, professional research language.
+"""
+
+    try:
+        response = llm.invoke(prompt)
+        answer = get_text_from_response(response)
+
+        print("[Research Synthesis Agent] Report generated.")
+
+        return {
+            "answer": answer
+        }
+
+    except Exception as error:
+        print(f"[Research Synthesis Agent] Error: {error}")
+
+        return {
+            "answer": f"Research synthesis failed: {error}"
+        }
 
 # ============================================================
 # 9. ANALYSIS AGENT
@@ -379,6 +535,7 @@ graph = StateGraph(ResearchState)
 graph.add_node("supervisor", supervisor_agent)
 graph.add_node("planner", planner_agent)
 graph.add_node("research_agent", research_agent)
+graph.add_node("research_synthesis", research_synthesis_agent)
 graph.add_node("web_search", web_search_agent)
 graph.add_node("analysis", analysis_agent)
 
@@ -397,7 +554,8 @@ graph.add_conditional_edges(
 graph.add_edge("planner", "research_agent")
 graph.add_edge("research_agent", END)
 
-graph.add_edge("web_search", END)
+graph.add_edge("web_search", "research_synthesis")
+graph.add_edge("research_synthesis", END)
 graph.add_edge("analysis", END)
 
 research_graph = graph.compile()
@@ -421,9 +579,11 @@ if __name__ == "__main__":
         raise SystemExit(1)
 
     initial_state = {
+        
         "question": question,
         "plan": [],
         "research_sources": [],
+        "search_results": [],
         "answer": "",
         "next_action": ""
     }
