@@ -1,13 +1,13 @@
 
 import os
 from typing import TypedDict
-
+from citation_verifier import verify_citations
 from dotenv import load_dotenv
 from langchain_tavily import TavilySearch
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import StateGraph, START, END
 from urllib.parse import urlparse
-
+from arxiv_verifier import get_arxiv_metadata
 # ============================================================
 # 1. LOAD ENVIRONMENT VARIABLES
 # ============================================================
@@ -26,6 +26,7 @@ class ResearchState(TypedDict):
     search_results: list[str]
     answer: str
     next_action: str
+    verified_sources: list[dict]
 
 
 ACADEMIC_DOMAINS = [
@@ -265,6 +266,8 @@ def web_search_agent(state: ResearchState):
         )
 
         results = search.invoke({"query": question})
+        print("\n[DEBUG] Raw Tavily response:")
+        print(results)
         search_results = results.get("results", [])
 
         if not search_results:
@@ -276,37 +279,84 @@ def web_search_agent(state: ResearchState):
                 "search_results": []
             }
 
+        
         academic_results = []
-        other_results = []
 
-        # Classify retrieved sources
+        # Verify research papers using arXiv and Crossref
         for item in search_results:
             url = item.get("url", "")
+            hostname = (urlparse(url).hostname or "").lower()
 
-            if is_academic_source(url):
-                academic_results.append(item)
+            # Accept only recognized academic paper URLs
+            if not is_research_paper_url(url):
+                continue
+
+            metadata = None
+
+            # Verification using arXiv API
+            if hostname in ["arxiv.org", "www.arxiv.org"]:
+                metadata = get_arxiv_metadata(url)
+
+                if metadata:
+                    item["verification_method"] = "arXiv API"
+
+            # Verification using Crossref API
             else:
-                other_results.append(item)
+                metadata = get_crossref_metadata(url)
 
-        # Prefer academic sources, but retain fallback results
-        if academic_results:
-            selected_results = academic_results + other_results[:2]
-            print(
-                f"[Web Search Agent] Academic sources found: "
-                f"{len(academic_results)}"
-            )
-        else:
-            selected_results = search_results
-            print(
-                "[Web Search Agent] No academic domains found. "
-                "Using general search results."
-            )
+                if metadata:
+                    item["verification_method"] = "Crossref API"
+
+            # Accept only successfully verified publications
+            if metadata:
+                item["verified_metadata"] = metadata
+                item["verification_status"] = "VERIFIED"
+
+                academic_results.append(item)
+
+                print(
+                    f"[Web Search Agent] Verified paper: "
+                    f"{metadata['title']} "
+                    f"({item['verification_method']})"
+                )
+            else:
+                print(
+                    f"[Web Search Agent] Rejected unverified paper: {url}"
+                )
+
+        selected_results = academic_results
+
+        print(
+            f"[Web Search Agent] Verified research papers: "
+            f"{len(selected_results)}"
+        )
+
+
+        if not selected_results:
+            return {
+                "answer": (
+                    "No verified arXiv research papers were found. "
+                    "Please try another research query."
+                ),
+                "research_sources": [],
+                "search_results": []
+            }
+
 
         formatted_results = []
         research_sources = []
+        verified_sources = []
 
+        
         for index, item in enumerate(selected_results, start=1):
-            title = item.get("title", "Untitled")
+            metadata = item.get("verified_metadata")
+
+            title = (
+                metadata["title"]
+                if metadata
+                else item.get("title", "Untitled")
+            )
+
             url = item.get("url", "")
             content = item.get(
                 "content",
@@ -314,26 +364,51 @@ def web_search_agent(state: ResearchState):
             )
             score = item.get("score", 0)
 
-            source_type = (
-                "Academic Domain"
-                if is_academic_source(url)
-                else "General Source"
-            )
+            if metadata:
+                source_type = "Verified arXiv Record"
+
+                metadata_text = f"""
+        Verified Metadata:
+        Paper ID: {metadata["paper_id"]}
+        Authors: {", ".join(metadata["authors"])}
+        Published: {metadata["published"]}
+        Updated: {metadata["updated"]}
+        Abstract: {metadata["abstract"][:1200]}
+        PDF URL: {metadata["pdf_url"]}
+        """
+            elif item.get("verification_status") == "URL_PATTERN_ONLY":
+                source_type = "Academic URL Pattern (Not API Verified)"
+                metadata_text = "Metadata verification not performed."
+            else:
+                source_type = "General or Unverified Source"
+                metadata_text = ""
 
             if url:
                 research_sources.append(url)
 
+                verified_sources.append({
+                    "index": index,
+                    "title": title,
+                    "url": url,
+                    "verification_method": item.get("verification_method"),
+                    "metadata": metadata
+                })
+
             formatted_results.append(
                 f"""
-Source [{index}]
-Title: {title}
-URL: {url}
-Source Type: {source_type}
-Relevance Score: {score}
-Content:
-{content}
-"""
+        Source [{index}]
+        Title: {title}
+        URL: {url}
+        Source Type: {source_type}
+        Relevance Score: {score}
+
+        {metadata_text}
+
+        Tavily Content:
+        {content}
+        """
             )
+
 
         print(
             f"[Web Search Agent] Selected "
@@ -341,20 +416,110 @@ Content:
         )
 
         return {
-            "answer": "Web search and source filtering completed.",
-            "research_sources": research_sources,
-            "search_results": formatted_results
-        }
+    "answer": "Web search and source filtering completed.",
+    "research_sources": research_sources,
+    "search_results": formatted_results,
+    "verified_sources": verified_sources
+}
 
     except Exception as error:
         print(f"[Web Search Agent] Error: {error}")
 
         return {
-            "answer": f"Web search failed: {error}",
-            "research_sources": [],
-            "search_results": []
-        }
+    "answer": "Web search and source filtering completed.",
+    "research_sources": research_sources,
+    "search_results": formatted_results,
+    "verified_sources": verified_sources
+}
 
+
+import re
+
+def is_research_paper_url(url: str) -> bool:
+    """
+    Check whether a URL looks like an individual
+    research paper rather than a search or topic page.
+    """
+
+    if not is_academic_source(url):
+        return False
+
+    try:
+        parsed = urlparse(url)
+        domain = parsed.hostname.lower().removeprefix("www.")
+        path = parsed.path.lower()
+        query = parsed.query.lower()
+
+        # arXiv individual papers
+        if domain == "arxiv.org":
+            return path.startswith(("/abs/", "/pdf/", "/html/"))
+
+        # ACL Anthology paper identifiers
+        if domain == "aclanthology.org":
+            return bool(
+                re.search(r"/\d{4}\.[a-z0-9-]+\.\d+", path)
+            )
+
+        # OpenReview individual submissions
+        if domain == "openreview.net":
+            return (
+                path in ["/forum", "/pdf"]
+                and "id=" in query
+            )
+
+        if domain == "nature.com":
+            return bool(
+                re.search(
+                    r"/articles/[a-z0-9-]+$",
+                    path
+                )
+            )
+
+        # Science individual articles
+        if domain == "science.org":
+            return "/doi/" in path
+
+        # IEEE individual documents
+        if domain == "ieeexplore.ieee.org":
+            return "/document/" in path
+
+        # ACM individual publications
+        if domain == "dl.acm.org":
+            return "/doi/" in path
+
+        # Springer individual articles or chapters
+        if domain == "link.springer.com":
+            return (
+                "/article/" in path
+                or "/chapter/" in path
+            )
+
+        # ScienceDirect individual articles
+        if domain == "sciencedirect.com":
+            return "/science/article/" in path
+
+        # PubMed individual records
+        if domain == "pubmed.ncbi.nlm.nih.gov":
+            return bool(re.fullmatch(r"/\d+/?", path))
+
+        # JMLR individual papers
+        if domain == "jmlr.org":
+            return "/papers/" in path
+
+        # PMLR individual papers
+        if domain == "proceedings.mlr.press":
+            return path.endswith((".html", ".pdf"))
+
+        # CVF conference papers
+        if domain == "cvf.org":
+            return "/content/" in path
+
+        # Other recognized academic domains:
+        # keep their domain classification for now.
+        return True
+
+    except Exception:
+        return False
 
 def research_synthesis_agent(state: ResearchState):
     question = state["question"]
@@ -428,11 +593,31 @@ Important Instructions:
         }
 
     except Exception as error:
-        print(f"[Research Synthesis Agent] Error: {error}")
+        error_message = str(error)
 
-        return {
-            "answer": f"Research synthesis failed: {error}"
-        }
+        print(
+            f"[Research Synthesis Agent] Error: {error_message}"
+        )
+
+        if "503" in error_message or "UNAVAILABLE" in error_message:
+            answer = (
+                "Gemini is temporarily unavailable due to high demand. "
+                "Your verified research sources were retrieved successfully. "
+                "Please try generating the report again later."
+            )
+
+        elif "429" in error_message or "RESOURCE_EXHAUSTED" in error_message:
+            answer = (
+                "Gemini API quota or rate limit has been reached. "
+                "Please check your API quota or wait for it to reset."
+            )
+
+        else:
+            answer = (
+                f"Research synthesis failed: {error_message}"
+            )
+
+        return {"answer": answer}
 
 # ============================================================
 # 9. ANALYSIS AGENT
@@ -527,6 +712,36 @@ def route_from_supervisor(state: ResearchState):
 
 
 # ============================================================
+# CITATION VERIFICATION AGENT
+# ============================================================
+
+def citation_verification_agent(state: ResearchState):
+
+    print("\n[Citation Verification Agent] Verifying citations...")
+
+    answer = state.get("answer", "")
+    verified_sources = state.get("verified_sources", [])
+
+    result = verify_citations(answer, verified_sources)
+
+    print(f"[Citation Verification Agent] Status: {result['message']}")
+    print(f"[Citation Verification Agent] Verified: {result['verified_citations']}")
+    print(f"[Citation Verification Agent] Missing: {result['missing_citations']}")
+    print(f"[Citation Verification Agent] Invalid URLs: {result['invalid_urls']}")
+
+    if not result["valid"]:
+        answer += (
+            "\n\n## Citation Verification Warning\n"
+            "Some citations or reference URLs could not be verified. "
+            f"Missing citations: {result['missing_citations']}. "
+            f"Invalid URLs: {result['invalid_urls']}."
+        )
+
+    return {
+        "answer": answer
+    }
+
+# ============================================================
 # 11. BUILD LANGGRAPH
 # ============================================================
 
@@ -536,6 +751,7 @@ graph.add_node("supervisor", supervisor_agent)
 graph.add_node("planner", planner_agent)
 graph.add_node("research_agent", research_agent)
 graph.add_node("research_synthesis", research_synthesis_agent)
+graph.add_node("citation_verification", citation_verification_agent)
 graph.add_node("web_search", web_search_agent)
 graph.add_node("analysis", analysis_agent)
 
@@ -555,7 +771,8 @@ graph.add_edge("planner", "research_agent")
 graph.add_edge("research_agent", END)
 
 graph.add_edge("web_search", "research_synthesis")
-graph.add_edge("research_synthesis", END)
+graph.add_edge("research_synthesis", "citation_verification")
+graph.add_edge("citation_verification", END)
 graph.add_edge("analysis", END)
 
 research_graph = graph.compile()
@@ -584,6 +801,7 @@ if __name__ == "__main__":
         "plan": [],
         "research_sources": [],
         "search_results": [],
+        "verified_sources": [],
         "answer": "",
         "next_action": ""
     }
