@@ -56,3 +56,29 @@ https://arxiv.org/abs/2404.18976
 
 print("\nTEST 3: MISSING REFERENCE")
 print(verify_citations(report_3, verified_sources))
+
+# TEST 4: Actual Gemini report format
+
+report_4 = """
+## 1. Introduction
+
+Multimodal AI combines different data modalities [1].
+
+## 7. References
+
+1. **Foundations of Multisensory Artificial Intelligence**
+   Authors: Research Paper Authors (2024)
+   URL: https://arxiv.org/html/2404.18976
+   ArXiv ID: `2404.18976v1`
+"""
+
+gemini_verified_sources = [
+    {
+        "index": 1,
+        "title": "Foundations of Multisensory Artificial Intelligence",
+        "url": "https://arxiv.org/html/2404.18976"
+    }
+]
+
+print("\nTEST 4: ACTUAL GEMINI REPORT FORMAT")
+print(verify_citations(report_4, gemini_verified_sources))

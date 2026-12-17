@@ -8,6 +8,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import StateGraph, START, END
 from urllib.parse import urlparse
 from arxiv_verifier import get_arxiv_metadata
+from app.rag.ingestion import ingest_pdf
 # ============================================================
 # 1. LOAD ENVIRONMENT VARIABLES
 # ============================================================
@@ -121,6 +122,7 @@ llm = ChatGoogleGenerativeAI(
 )
 
 
+
 # ============================================================
 # 5. SUPERVISOR AGENT
 # ============================================================
@@ -130,6 +132,20 @@ def supervisor_agent(state: ResearchState):
     question = state["question"].lower()
 
     print("\n[Supervisor] Deciding what to do...")
+
+    pdf_keywords = [
+        "uploaded pdf",
+        "uploaded document",
+        "uploaded paper",
+        "this pdf",
+        "this document",
+        "from the pdf",
+        "from the document",
+        "in the pdf",
+        "in the document",
+        "pdf file",
+        "local pdf"
+    ]
 
     web_keywords = [
         "latest",
@@ -151,7 +167,10 @@ def supervisor_agent(state: ResearchState):
         "disadvantages"
     ]
 
-    if any(keyword in question for keyword in web_keywords):
+    if any(keyword in question for keyword in pdf_keywords):
+        decision = "PDF_SEARCH"
+
+    elif any(keyword in question for keyword in web_keywords):
         decision = "WEB_SEARCH"
 
     elif any(keyword in question for keyword in analysis_keywords):
@@ -163,6 +182,7 @@ def supervisor_agent(state: ResearchState):
     print(f"[Supervisor] Decision: {decision}")
 
     return {"next_action": decision}
+
 
 
 # ============================================================
@@ -691,6 +711,7 @@ Important instructions:
             "answer": f"Analysis failed: {error}"
         }
 
+
 # ============================================================
 # 10. ROUTING FUNCTION
 # ============================================================
@@ -707,6 +728,9 @@ def route_from_supervisor(state: ResearchState):
 
     elif action == "ANALYZE":
         return "analysis"
+
+    elif action == "PDF_SEARCH":
+        return "pdf_search"
 
     return "planner"
 
@@ -741,9 +765,12 @@ def citation_verification_agent(state: ResearchState):
         "answer": answer
     }
 
+
 # ============================================================
 # 11. BUILD LANGGRAPH
 # ============================================================
+
+from app.agents.rag_agent import rag_agent
 
 graph = StateGraph(ResearchState)
 
@@ -754,6 +781,7 @@ graph.add_node("research_synthesis", research_synthesis_agent)
 graph.add_node("citation_verification", citation_verification_agent)
 graph.add_node("web_search", web_search_agent)
 graph.add_node("analysis", analysis_agent)
+graph.add_node("rag_agent", rag_agent)
 
 graph.add_edge(START, "supervisor")
 
@@ -763,7 +791,8 @@ graph.add_conditional_edges(
     {
         "planner": "planner",
         "web_search": "web_search",
-        "analysis": "analysis"
+        "analysis": "analysis",
+        "pdf_search": "rag_agent"
     }
 )
 
@@ -773,9 +802,12 @@ graph.add_edge("research_agent", END)
 graph.add_edge("web_search", "research_synthesis")
 graph.add_edge("research_synthesis", "citation_verification")
 graph.add_edge("citation_verification", END)
+
 graph.add_edge("analysis", END)
+graph.add_edge("rag_agent", END)
 
 research_graph = graph.compile()
+
 
 
 # ============================================================
@@ -788,6 +820,13 @@ if __name__ == "__main__":
     print("       RESEARCHPILOT")
     print("   Autonomous Research Agent")
     print("================================")
+    pdf_path = input(
+        "\nEnter PDF path (or press Enter to skip): "
+    ).strip()
+
+    if pdf_path:
+        print("\n[ResearchPilot] Ingesting PDF...")
+        ingest_pdf(pdf_path)
 
     question = input("\nEnter your research question: ").strip()
 

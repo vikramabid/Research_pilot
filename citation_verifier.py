@@ -10,16 +10,13 @@ def normalize_url(url: str) -> str:
 
 
 def verify_citations(answer: str, verified_sources: list):
-    """
-    Check citation numbers and reference URLs
-    against verified research sources.
-    """
+    """Verify inline citations and their reference URLs."""
 
+    # Support: ## References and ## 7. References
     sections = re.split(
-        r"##?\s*References",
+        r"(?im)^[ \t]*#{1,6}[ \t]*(?:\d+\.[ \t]*)?References\b.*$",
         answer,
-        maxsplit=1,
-        flags=re.IGNORECASE
+        maxsplit=1
     )
 
     if len(sections) < 2:
@@ -34,7 +31,6 @@ def verify_citations(answer: str, verified_sources: list):
     report_body = sections[0]
     reference_text = sections[1]
 
-    # Extract inline citations from the report body
     citation_numbers = set(
         re.findall(r"\[(\d+)\]", report_body)
     )
@@ -43,7 +39,18 @@ def verify_citations(answer: str, verified_sources: list):
     missing_citations = []
     invalid_urls = []
 
-    # Check each citation against its reference entry
+    # Support both [1] and 1. reference formats
+    entry_pattern = re.compile(
+        r"(?ms)^[ \t]*(?:[*+\-][ \t]*)?(?:\[(\d+)\]|(\d+)\.)[ \t]*"
+        r"(.*?)(?=^[ \t]*(?:[*+\-][ \t]*)?(?:\[\d+\]|\d+\.)[ \t]|\Z)"
+    )
+
+    references = {}
+
+    for match in entry_pattern.finditer(reference_text):
+        number = match.group(1) or match.group(2)
+        references[number] = match.group(3)
+
     for number in citation_numbers:
 
         source = next(
@@ -54,25 +61,14 @@ def verify_citations(answer: str, verified_sources: list):
             None
         )
 
-        if not source:
+        if not source or number not in references:
             missing_citations.append(number)
             continue
 
-        reference_pattern = (
-            rf"(?ms)^\s*[*\-]?\s*\[{number}\]"
-            rf"(.*?)(?=^\s*[*\-]?\s*\[\d+\]|\Z)"
-        )
-
-        match = re.search(reference_pattern, reference_text)
-
-        if not match:
-            missing_citations.append(number)
-            continue
-
-        reference_entry = match.group(1)
+        reference_entry = references[number]
 
         urls = re.findall(
-            r"https?://[^\s<>]+",
+            r"https?://[^\s<>`]+",
             reference_entry
         )
 
@@ -83,7 +79,6 @@ def verify_citations(answer: str, verified_sources: list):
         reference_url = normalize_url(urls[0])
         source_url = normalize_url(source.get("url", ""))
 
-        # Validate URL structure and source URL match
         try:
             parsed = urlparse(reference_url)
 
